@@ -43,22 +43,62 @@ def auth_configured() -> bool:
     return os.path.isfile(auth_path())
 
 
-def _api():
+def _load_ytmusic(path: str):
     if not available():
         raise YTMusicError(
             "ytmusicapi is not installed. Reinstall lucidadl or run "
             "`pip install ytmusicapi`."
         )
+    try:
+        from ytmusicapi import YTMusic
+        _normalize_browser_auth_file(path)
+        return YTMusic(path)
+    except Exception as exc:
+        # Compatibility fallback for already-saved broken browser auth files.
+        try:
+            import json
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                keys = {str(k).lower() for k in data}
+                oauth_keys = {"scope", "token_type", "access_token", "refresh_token", "expires_at", "expires_in"}
+                if "cookie" in keys and "authorization" not in keys and not oauth_keys.issubset(keys):
+                    data["authorization"] = "SAPISIDHASH 0_0"
+                    from ytmusicapi import YTMusic
+                    return YTMusic(data)
+        except Exception:
+            pass
+        raise YTMusicError(f"could not load YouTube Music auth: {exc}") from exc
+
+
+def _api():
     if not auth_configured():
         raise YTMusicError(
             "YouTube Music auth is missing. Run `lucida ytmusic auth` first "
             f"(browser headers are saved to {auth_path()})."
         )
+    return _load_ytmusic(auth_path())
+
+
+def _normalize_browser_auth_file(path: str) -> None:
+    """Ensure browser-cookie auth is detected as BROWSER by ytmusicapi 1.12+."""
     try:
-        from ytmusicapi import YTMusic
-        return YTMusic(auth_path())
-    except Exception as exc:
-        raise YTMusicError(f"could not load YouTube Music auth: {exc}") from exc
+        import json
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return
+        keys = {str(k).lower() for k in data}
+        oauth_keys = {"scope", "token_type", "access_token", "refresh_token", "expires_at", "expires_in"}
+        if oauth_keys.issubset(keys):
+            return
+        if "cookie" in keys and "authorization" not in keys:
+            data["authorization"] = "SAPISIDHASH 0_0"
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=True, indent=4, sort_keys=True)
+    except Exception:
+        # Leave file as-is; loader will report the real error.
+        return
 
 
 def save_auth_headers(raw: str) -> str:
@@ -75,6 +115,7 @@ def save_auth_headers(raw: str) -> str:
     try:
         import ytmusicapi
         ytmusicapi.setup(filepath=auth_path(), headers_raw=raw)
+        _normalize_browser_auth_file(auth_path())
     except Exception as exc:
         raise YTMusicError(f"could not save YouTube Music auth: {exc}") from exc
     return auth_path()
@@ -87,6 +128,7 @@ def save_auth_file(source: str) -> str:
     os.makedirs(os.path.dirname(auth_path()), exist_ok=True)
     try:
         shutil.copyfile(source, auth_path())
+        _normalize_browser_auth_file(auth_path())
     except Exception as exc:
         raise YTMusicError(f"could not copy YouTube Music auth: {exc}") from exc
     return auth_path()
@@ -103,6 +145,7 @@ def interactive_auth() -> str:
     try:
         import ytmusicapi
         ytmusicapi.setup(filepath=auth_path())
+        _normalize_browser_auth_file(auth_path())
     except Exception as exc:
         raise YTMusicError(f"could not save YouTube Music auth: {exc}") from exc
     return auth_path()
@@ -155,13 +198,7 @@ def verify_auth(path: Optional[str] = None) -> None:
     if path is None:
         api = _api()
     else:
-        if not available():
-            raise YTMusicError("ytmusicapi is not installed.")
-        try:
-            from ytmusicapi import YTMusic
-            api = YTMusic(path)
-        except Exception as exc:
-            raise YTMusicError(f"could not load YouTube Music auth: {exc}") from exc
+        api = _load_ytmusic(path)
     errors = []
     for method_name, args in (("get_account_info", ()), ("get_library_playlists", (1,))):
         method = getattr(api, method_name, None)
@@ -221,6 +258,7 @@ async def capture_browser_auth(prompt: str = "Press Enter after you are logged i
     try:
         import ytmusicapi
         ytmusicapi.setup(filepath=tmp, headers_raw=raw)
+        _normalize_browser_auth_file(tmp)
         verify_auth(tmp)
         os.replace(tmp, auth_path())
     finally:
