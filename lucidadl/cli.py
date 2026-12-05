@@ -940,23 +940,31 @@ def ytmusic_group():
 
 @ytmusic_group.command("auth")
 @click.option("--headers-file", type=click.Path(exists=True, dir_okay=False),
-              default=None, help="File containing the browser request headers.")
+              default=None, help="File containing browser request headers.")
 @click.option("--auth-file", "auth_file", type=click.Path(exists=True, dir_okay=False),
               default=None, help="Existing ytmusicapi browser.json to copy.")
-def ytmusic_auth_cmd(headers_file, auth_file):
+@click.option("--live", is_flag=True,
+              help="Open Chromium, load music.youtube.com, and copy cookies after login "
+                   "(default when no file is given).")
+@click.option("--paste", is_flag=True,
+              help="Paste request headers manually instead of using the live browser.")
+def ytmusic_auth_cmd(headers_file, auth_file, live, paste):
     """Save YouTube Music browser auth for liked songs and discovery."""
-    if headers_file and auth_file:
-        raise click.UsageError("Choose either --headers-file or --auth-file, not both.")
+    if sum(bool(value) for value in (headers_file, auth_file, live, paste)) > 1:
+        raise click.UsageError(
+            "Choose one of --headers-file, --auth-file, --live, or --paste.")
     try:
         if auth_file:
             path = ytmusic.save_auth_file(auth_file)
         elif headers_file:
             with open(headers_file, encoding="utf-8") as handle:
                 path = ytmusic.save_auth_headers(handle.read())
-        else:
+        elif paste:
             click.echo("Open https://music.youtube.com in a browser, then copy the "
                        "request headers for a music.youtube.com request.")
             path = ytmusic.interactive_auth()
+        else:
+            path = asyncio.run(ytmusic.capture_browser_auth())
     except ytmusic.YTMusicError as exc:
         _ytmusic_fail(exc)
         return

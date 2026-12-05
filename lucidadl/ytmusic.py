@@ -7,6 +7,7 @@ integration is not installed.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import hashlib
 import os
@@ -104,6 +105,79 @@ def interactive_auth() -> str:
         ytmusicapi.setup(filepath=auth_path())
     except Exception as exc:
         raise YTMusicError(f"could not save YouTube Music auth: {exc}") from exc
+    return auth_path()
+
+
+def cookie_header(cookies: Iterable[Dict[str, Any]]) -> str:
+    """Build a Cookie request header from Playwright cookie objects."""
+    pairs = []
+    for cookie in cookies or []:
+        domain = str(cookie.get("domain") or "").lower()
+        if "youtube.com" not in domain and "google.com" not in domain:
+            continue
+        name = str(cookie.get("name") or "").strip()
+        value = cookie.get("value")
+        if name and value is not None:
+            pairs.append(f"{name}={value}")
+    return "; ".join(pairs)
+
+
+def headers_from_cookies(cookies: Iterable[Dict[str, Any]], user_agent: str) -> str:
+    """Make the request-header block expected by ytmusicapi.setup()."""
+    header = cookie_header(cookies)
+    if not header:
+        raise YTMusicError("no YouTube/Google cookies found in the browser session")
+    names = {pair.split("=", 1)[0] for pair in header.split("; ") if "=" in pair}
+    if not any(name in names for name in ("SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID")):
+        raise YTMusicError(
+            "the browser session is not logged in to YouTube Music "
+            "(SAPISID cookie missing); log in and try again"
+        )
+    return "\n".join([
+        f"cookie: {header}",
+        "x-goog-authuser: 0",
+        f"user-agent: {user_agent or 'Mozilla/5.0'}",
+        "x-youtube-client-name: 1",
+        "x-youtube-client-version: 2.20260201.00.00",
+        "origin: https://music.youtube.com",
+    ])
+
+
+def verify_auth() -> None:
+    """Fail early when a saved header block cannot read the account."""
+    api = _api()
+    try:
+        api.get_account_info()
+    except Exception as exc:
+        raise YTMusicError(
+            f"YouTube Music auth was saved, but the account check failed: {exc}"
+        ) from exc
+
+
+async def capture_browser_auth(prompt: str = "Press Enter after you are logged in…") -> str:
+    """Open Chromium, let the user log in, then copy cookies into ytmusicapi auth."""
+    try:
+        from .session import BrowserClosed, get_page, lucida_context
+    except Exception as exc:  # pragma: no cover - import guard
+        raise YTMusicError(f"browser support is unavailable: {exc}") from exc
+    print("Opening YouTube Music in Chromium. Log in to the account you want to use.")
+    async with lucida_context(headless=False) as ctx:
+        try:
+            page = await get_page(ctx)
+            await page.goto("https://music.youtube.com/", wait_until="domcontentloaded",
+                            timeout=60_000)
+            print(prompt)
+            await asyncio.to_thread(input)
+            await page.wait_for_timeout(500)
+            user_agent = await page.evaluate("navigator.userAgent")
+            cookies = await ctx.cookies()
+        except BrowserClosed as exc:
+            raise YTMusicError(f"the browser closed before authentication: {exc}") from exc
+        except Exception as exc:
+            raise YTMusicError(f"could not read YouTube Music cookies: {exc}") from exc
+    raw = headers_from_cookies(cookies, user_agent)
+    save_auth_headers(raw)
+    verify_auth()
     return auth_path()
 
 

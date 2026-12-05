@@ -224,11 +224,15 @@ position. The import stops with a clear error instead of accepting a known parti
 
 ### 4. YouTube Music account, liked songs, and discovery
 
-Authenticated YouTube Music support uses `ytmusicapi`. Save browser headers once:
+Authenticated YouTube Music support uses `ytmusicapi`. The easiest way is live browser
+login: lucidadl opens Chromium, you sign in to music.youtube.com, then press Enter and it
+copies the session cookies into the local ytmusicapi auth file.
 
 ```bash
 lucida ytmusic auth
-# or import an existing ytmusicapi browser.json:
+# manual alternatives:
+lucida ytmusic auth --paste
+lucida ytmusic auth --headers-file "C:/path/to/headers.txt"
 lucida ytmusic auth --auth-file "C:/path/to/browser.json"
 ```
 
