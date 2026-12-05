@@ -111,14 +111,21 @@ def interactive_auth() -> str:
 def cookie_header(cookies: Iterable[Dict[str, Any]]) -> str:
     """Build a Cookie request header from Playwright cookie objects."""
     pairs = []
+    seen = set()
     for cookie in cookies or []:
-        domain = str(cookie.get("domain") or "").lower()
-        if "youtube.com" not in domain and "google.com" not in domain:
+        domain = str(cookie.get("domain") or "").lower().lstrip(".")
+        if not (domain == "youtube.com" or domain.endswith(".youtube.com")
+                or domain == "google.com" or domain.endswith(".google.com")):
             continue
         name = str(cookie.get("name") or "").strip()
         value = cookie.get("value")
-        if name and value is not None:
-            pairs.append(f"{name}={value}")
+        if not name or value is None:
+            continue
+        key = (name, str(value))
+        if key in seen:
+            continue
+        seen.add(key)
+        pairs.append(f"{name}={value}")
     return "; ".join(pairs)
 
 
@@ -143,24 +150,43 @@ def headers_from_cookies(cookies: Iterable[Dict[str, Any]], user_agent: str) -> 
     ])
 
 
-def verify_auth() -> None:
+def verify_auth(path: Optional[str] = None) -> None:
     """Fail early when a saved header block cannot read the account."""
-    api = _api()
-    try:
-        api.get_account_info()
-    except Exception as exc:
-        raise YTMusicError(
-            f"YouTube Music auth was saved, but the account check failed: {exc}"
-        ) from exc
+    if path is None:
+        api = _api()
+    else:
+        if not available():
+            raise YTMusicError("ytmusicapi is not installed.")
+        try:
+            from ytmusicapi import YTMusic
+            api = YTMusic(path)
+        except Exception as exc:
+            raise YTMusicError(f"could not load YouTube Music auth: {exc}") from exc
+    errors = []
+    for method_name, args in (("get_account_info", ()), ("get_library_playlists", (1,))):
+        method = getattr(api, method_name, None)
+        if method is None:
+            continue
+        try:
+            method(*args)
+            return
+        except Exception as exc:
+            errors.append(f"{method_name}: {exc}")
+    raise YTMusicError(
+        "YouTube Music auth could not access the account. "
+        "Make sure you are logged in on music.youtube.com and try again. "
+        + (" Details: " + " | ".join(errors) if errors else "")
+    )
 
 
-async def capture_browser_auth(prompt: str = "Press Enter after you are logged in…") -> str:
+async def capture_browser_auth(prompt: str = "Press Enter after you are logged in and can see YouTube Music Home…") -> str:
     """Open Chromium, let the user log in, then copy cookies into ytmusicapi auth."""
     try:
         from .session import BrowserClosed, get_page, lucida_context
     except Exception as exc:  # pragma: no cover - import guard
         raise YTMusicError(f"browser support is unavailable: {exc}") from exc
     print("Opening YouTube Music in Chromium. Log in to the account you want to use.")
+    print("After login, open the YouTube Music home/library page, then return here.")
     async with lucida_context(headless=False) as ctx:
         try:
             page = await get_page(ctx)
@@ -168,16 +194,41 @@ async def capture_browser_auth(prompt: str = "Press Enter after you are logged i
                             timeout=60_000)
             print(prompt)
             await asyncio.to_thread(input)
-            await page.wait_for_timeout(500)
+            # Give the page a chance to settle after login/redirect.
+            try:
+                await page.goto("https://music.youtube.com/", wait_until="domcontentloaded",
+                                timeout=30_000)
+            except Exception:
+                pass
+            await page.wait_for_timeout(1500)
             user_agent = await page.evaluate("navigator.userAgent")
-            cookies = await ctx.cookies()
+            cookies = await ctx.cookies([
+                "https://music.youtube.com/",
+                "https://www.youtube.com/",
+                "https://accounts.google.com/",
+                "https://google.com/",
+            ])
+            if not cookies:
+                cookies = await ctx.cookies()
         except BrowserClosed as exc:
             raise YTMusicError(f"the browser closed before authentication: {exc}") from exc
         except Exception as exc:
             raise YTMusicError(f"could not read YouTube Music cookies: {exc}") from exc
     raw = headers_from_cookies(cookies, user_agent)
-    save_auth_headers(raw)
-    verify_auth()
+    # Save to temp, verify, then atomically move into place.
+    os.makedirs(os.path.dirname(auth_path()), exist_ok=True)
+    tmp = auth_path() + ".tmp"
+    try:
+        import ytmusicapi
+        ytmusicapi.setup(filepath=tmp, headers_raw=raw)
+        verify_auth(tmp)
+        os.replace(tmp, auth_path())
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
     return auth_path()
 
 

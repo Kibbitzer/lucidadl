@@ -964,6 +964,7 @@ def ytmusic_auth_cmd(headers_file, auth_file, live, paste):
                        "request headers for a music.youtube.com request.")
             path = ytmusic.interactive_auth()
         else:
+            click.echo("A Chromium window will open. Log in to YouTube Music, then return to the terminal.")
             path = asyncio.run(ytmusic.capture_browser_auth())
     except ytmusic.YTMusicError as exc:
         _ytmusic_fail(exc)
