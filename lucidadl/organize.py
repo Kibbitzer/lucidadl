@@ -10,16 +10,23 @@ import tempfile
 import zipfile
 from typing import Dict, List, Optional
 
-from . import utils
+from . import paths, utils
 from .api import _long
 
 AUDIO_EXT = {".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac", ".aiff", ".aif"}
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 
-# Top-level grouping under the music root: albums/tracks live under Artists/<Artist>/…,
-# playlists live under Playlists/<Playlist name>/ — so the two never mix.
+# Legacy top-level names retained for compatibility with old downloaded trees.
 ARTISTS_DIR = "Artists"
 PLAYLISTS_DIR = "Playlists"
+# Configurable metadata templates.  A template describes the whole on-disk path
+# *including* the filename stem; the extension is appended by place_file().
+DEFAULT_FOLDER_FORMAT = (
+    '{album-artist}/{year} - {album}/{track-number} - {song-name} "Ft. {featured-artist}"'
+)
+DEFAULT_PLAYLIST_FOLDER_FORMAT = (
+    'Playlists/{playlist}/{track-number} - {song-name}'
+)
 
 try:  # mutagen is a hard dep; a missing/broken install must be VISIBLE, not silent
     import mutagen as _mutagen
@@ -55,6 +62,10 @@ def read_tags(path: str) -> Dict[str, str]:
             "albumartist": first("albumartist"),
             "album": first("album"),
             "title": first("title"),
+            "date": first("date"),
+            "year": first("year"),
+            "tracknumber": first("tracknumber"),
+            "discnumber": first("discnumber"),
         }
     except Exception:
         return {}
@@ -154,6 +165,100 @@ def _title_and_ext(basename: str, meta: Dict[str, str] = None,
     return stem, ext
 
 
+def _config_template(key: str, default: str) -> str:
+    value = str(paths.load_config().get(key) or "").strip()
+    return value or default
+
+
+def folder_format() -> str:
+    return _config_template("folder_format", DEFAULT_FOLDER_FORMAT)
+
+
+def playlist_folder_format() -> str:
+    return _config_template("playlist_folder_format", DEFAULT_PLAYLIST_FOLDER_FORMAT)
+
+
+def _first(*values) -> str:
+    for value in values:
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _template_values(tags: Dict[str, str], meta: Dict[str, str],
+                     collection: str = None, track_no: str = None) -> Dict[str, str]:
+    tags = tags or {}
+    meta = meta or {}
+    artist = _first(tags.get("artist"), meta.get("artist"))
+    album_artist = _first(tags.get("albumartist"), meta.get("albumartist"), artist)
+    album = _first(tags.get("album"), meta.get("album"))
+    date = _first(tags.get("date"), tags.get("year"), meta.get("date"), meta.get("year"))
+    year = re.search(r"\d{4}", date).group(0) if re.search(r"\d{4}", date) else date
+    track = _first(track_no, tags.get("tracknumber"), meta.get("tracknumber"))
+    song = _first(meta.get("song_name"), tags.get("title"), meta.get("title"))
+    featured = _first(meta.get("featured_artist"), meta.get("featured-artist"))
+    return {
+        "artist": artist or "Unknown Artist",
+        "album-artist": album_artist or "Unknown Artist",
+        "album": album or "Unknown Album",
+        "year": year,
+        "track-number": track,
+        "song-name": song or "Unknown Title",
+        "title": _first(meta.get("title"), tags.get("title"), song),
+        "featured-artist": featured,
+        "disc-number": _first(tags.get("discnumber"), meta.get("discnumber")),
+        "playlist": collection or "",
+    }
+
+
+_PLACEHOLDER = re.compile(r"\{([^{}]+)\}")
+
+
+def _safe_value(value: str) -> str:
+    return utils.sanitize(str(value or ""), fallback="")
+
+
+def _render_template(template: str, values: Dict[str, str]) -> List[str]:
+    """Render a path template, sanitizing each component and dropping empty parts."""
+    def substitute(match):
+        key = match.group(1).strip()
+        return _safe_value(values.get(key, ""))
+
+    rendered = _PLACEHOLDER.sub(substitute, template or "")
+    parts: List[str] = []
+    for raw in re.split(r"[\\/]+", rendered):
+        part = re.sub(r"\s+", " ", raw).strip().strip(". ")
+        # Drop orphan separators left by empty placeholders (year, track number,
+        # featured artist, ...).
+        part = re.sub(r"^\s*-\s+", "", part)
+        part = re.sub(r"\s+-\s*$", "", part)
+        # A missing featured artist leaves `"Ft. "` / `(Ft. )` behind.
+        part = part.replace('"', "")
+        part = re.sub(r'\s*["\'(]?\s*Ft\.\s*["\')]?$', "", part, flags=re.I)
+        part = re.sub(r'\s*["\'(]?\s*(?:feat\.?|featuring)\s*["\')]?$', "", part, flags=re.I)
+        part = re.sub(r"\s{2,}", " ", part).strip().strip(". ")
+        if part and part not in {"-", "–", "—"}:
+            parts.append(utils.sanitize(part))
+    return parts
+
+
+def render_folder(template: str, values: Dict[str, str]) -> str:
+    return os.path.join(*_render_template(template, values)) if template else ""
+
+
+def playlist_dir(music_root: str, collection: str) -> str:
+    """The configured playlist folder, without the track filename component."""
+    values = _template_values({}, {}, collection=collection)
+    values["track-number"] = ""
+    values["song-name"] = ""
+    values["title"] = ""
+    values["featured-artist"] = ""
+    parts = _render_template(playlist_folder_format(), values)
+    return os.path.join(music_root, *parts) if parts else os.path.join(
+        music_root, PLAYLISTS_DIR, utils.sanitize(collection or "playlist"))
+
+
 def place_file(path: str, music_root: str, collection: str = None,
                meta: Dict[str, str] = None, track_no: str = None,
                prefer_meta_title: bool = True) -> str:
@@ -163,13 +268,20 @@ def place_file(path: str, music_root: str, collection: str = None,
     `track_no` so they keep the playlist order instead of sorting alphabetically.
     `meta` (API artist/album) is the fallback used when embedded tags are missing.
     A '6/12' style embedded tracknumber is rewritten to '6' (best-effort)."""
+    tags = read_tags(path)
+    meta = dict(meta or {})
     title, ext = _title_and_ext(os.path.basename(path), meta, prefer_meta_title)
-    if collection:
-        dest_dir = os.path.join(music_root, PLAYLISTS_DIR, utils.sanitize(collection))
-        stem = f"{track_no} - {title}" if track_no else title
-    else:
-        dest_dir = album_dir(os.path.join(music_root, ARTISTS_DIR), read_tags(path), meta)
-        stem = title
+    if prefer_meta_title and title:
+        meta.setdefault("title", title)
+    values = _template_values(tags, meta, collection=collection, track_no=track_no)
+    template = playlist_folder_format() if collection else folder_format()
+    parts = _render_template(template, values)
+    if len(parts) <= 1:
+        # A malformed/too-short template must still leave the file reachable.
+        parts = [utils.sanitize(values["album-artist"]), utils.sanitize(values["album"]),
+                 utils.sanitize(title)]
+    stem, dest_parts = parts[-1], parts[:-1]
+    dest_dir = os.path.join(music_root, *dest_parts) if dest_parts else music_root
     final = _move_into(path, dest_dir, utils.sanitize_filename(stem + ext))
     fix_track_number(final)
     return final
@@ -228,8 +340,8 @@ def write_m3u8(folder: str) -> Optional[str]:
 
 
 def write_playlist_m3u(music_root: str, collection: str) -> Optional[str]:
-    """Generate the .m3u8 sidecar for a downloaded playlist (Playlists/<collection>/)."""
-    return write_m3u8(os.path.join(music_root, PLAYLISTS_DIR, utils.sanitize(collection)))
+    """Generate the .m3u8 sidecar in the configured playlist folder."""
+    return write_m3u8(playlist_dir(music_root, collection))
 
 
 def process_download(path: str, music_root: str, collection: str = None,

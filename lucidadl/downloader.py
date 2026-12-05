@@ -238,8 +238,7 @@ async def _download_target(client, state, target, country, out, dedup, organize_
     log = reporter.log
     # For a playlist, dedup is scoped to the playlist folder: a track already in
     # Artists/ (or another playlist) is still fetched into THIS playlist if it's missing.
-    under = (os.path.join(out, organize.PLAYLISTS_DIR, utils.sanitize(collection))
-             if collection else None)
+    under = organize.playlist_dir(out, collection) if collection else None
     state_key = url
     task_key = url
     if collection and target.get("track_no"):

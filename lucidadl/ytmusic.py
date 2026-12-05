@@ -1,0 +1,370 @@
+"""YouTube Music import and discovery helpers.
+
+Authentication uses ytmusicapi's browser-header file.  The module imports
+ytmusicapi lazily so the rest of lucidadl keeps working when the optional
+integration is not installed.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import os
+import random
+import re
+import shutil
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+
+from . import paths
+
+DEFAULT_DISCOVERY_MODE = "both"
+DISCOVERY_MODES = ("home", "generated", "both")
+
+
+class YTMusicError(RuntimeError):
+    """User-actionable YouTube Music failure."""
+
+
+def available() -> bool:
+    try:
+        import ytmusicapi  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+def auth_path() -> str:
+    return paths.YTMUSIC_AUTH_PATH
+
+
+def auth_configured() -> bool:
+    return os.path.isfile(auth_path())
+
+
+def _api():
+    if not available():
+        raise YTMusicError(
+            "ytmusicapi is not installed. Reinstall lucidadl or run "
+            "`pip install ytmusicapi`."
+        )
+    if not auth_configured():
+        raise YTMusicError(
+            "YouTube Music auth is missing. Run `lucida ytmusic auth` first "
+            f"(browser headers are saved to {auth_path()})."
+        )
+    try:
+        from ytmusicapi import YTMusic
+        return YTMusic(auth_path())
+    except Exception as exc:
+        raise YTMusicError(f"could not load YouTube Music auth: {exc}") from exc
+
+
+def save_auth_headers(raw: str) -> str:
+    """Save pasted browser request headers through ytmusicapi.setup()."""
+    if not available():
+        raise YTMusicError(
+            "ytmusicapi is not installed. Reinstall lucidadl or run "
+            "`pip install ytmusicapi`."
+        )
+    raw = (raw or "").strip()
+    if not raw:
+        raise YTMusicError("empty browser headers")
+    os.makedirs(os.path.dirname(auth_path()), exist_ok=True)
+    try:
+        import ytmusicapi
+        ytmusicapi.setup(filepath=auth_path(), headers_raw=raw)
+    except Exception as exc:
+        raise YTMusicError(f"could not save YouTube Music auth: {exc}") from exc
+    return auth_path()
+
+
+def save_auth_file(source: str) -> str:
+    """Copy an existing ytmusicapi browser.json / headers JSON into app data."""
+    if not os.path.isfile(source):
+        raise YTMusicError(f"auth file not found: {source}")
+    os.makedirs(os.path.dirname(auth_path()), exist_ok=True)
+    try:
+        shutil.copyfile(source, auth_path())
+    except Exception as exc:
+        raise YTMusicError(f"could not copy YouTube Music auth: {exc}") from exc
+    return auth_path()
+
+
+def interactive_auth() -> str:
+    """Run ytmusicapi's interactive browser-header setup."""
+    if not available():
+        raise YTMusicError(
+            "ytmusicapi is not installed. Reinstall lucidadl or run "
+            "`pip install ytmusicapi`."
+        )
+    os.makedirs(os.path.dirname(auth_path()), exist_ok=True)
+    try:
+        import ytmusicapi
+        ytmusicapi.setup(filepath=auth_path())
+    except Exception as exc:
+        raise YTMusicError(f"could not save YouTube Music auth: {exc}") from exc
+    return auth_path()
+
+
+def discovery_mode() -> str:
+    value = str(paths.load_config().get("ytmusic_discovery") or DEFAULT_DISCOVERY_MODE).lower()
+    return value if value in DISCOVERY_MODES else DEFAULT_DISCOVERY_MODE
+
+
+def _text(value: Any) -> str:
+    return " ".join(str(value or "").replace("\xa0", " ").split())
+
+
+def _join_artists(artists: Any) -> str:
+    if isinstance(artists, str):
+        return _text(artists)
+    names = []
+    for artist in artists or []:
+        if isinstance(artist, dict):
+            name = _text(artist.get("name"))
+        else:
+            name = _text(artist)
+        if name:
+            names.append(name)
+    return ", ".join(names)
+
+
+_FEAT_RE = re.compile(r"\s*(?:\(|\[)?\s*(?:feat\.?|ft\.?|featuring)\s+([^)\]]+)(?:\)|\])?", re.I)
+
+
+def split_featured(title: str) -> Tuple[str, str]:
+    """Return (title without the feature, featured artist) when present."""
+    title = _text(title)
+    match = _FEAT_RE.search(title)
+    if not match:
+        return title, ""
+    featured = _text(match.group(1))
+    clean = _text(_FEAT_RE.sub("", title))
+    return clean or title, featured
+
+
+def _album_name(track: Dict[str, Any]) -> str:
+    album = track.get("album")
+    if isinstance(album, dict):
+        return _text(album.get("name") or album.get("title"))
+    return _text(album)
+
+
+def _year(track: Dict[str, Any]) -> str:
+    album = track.get("album") if isinstance(track.get("album"), dict) else {}
+    for value in (
+        track.get("year"), track.get("releaseYear"), track.get("release_year"),
+        album.get("year"), album.get("releaseYear"), album.get("release_year"),
+    ):
+        text = _text(value)
+        if text:
+            match = re.search(r"\d{4}", text)
+            return match.group(0) if match else text
+    return ""
+
+
+def track_item(track: Dict[str, Any], index: int = 0) -> Optional[Dict[str, Any]]:
+    """Convert one ytmusicapi track object to lucidadl's query/item shape."""
+    if not isinstance(track, dict) or not track.get("title"):
+        return None
+    artists = _join_artists(track.get("artists"))
+    title = _text(track.get("title"))
+    song_name, featured = split_featured(title)
+    query = f"{artists} - {title}" if artists else title
+    track_no = _text(track.get("trackNumber") or track.get("track_number") or index or "")
+    return {
+        "query": query,
+        "title": title,
+        "song_name": song_name,
+        "artist": artists,
+        "album": _album_name(track),
+        "year": _year(track),
+        "track_no": track_no,
+        "featured_artist": featured,
+        "video_id": _text(track.get("videoId") or track.get("video_id")),
+    }
+
+
+def _items(tracks: Iterable[Any], start: int = 1) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for offset, track in enumerate(tracks or [], start):
+        item = track_item(track, offset)
+        if item:
+            out.append(item)
+    return out
+
+
+def liked_items(limit: int = 0) -> List[Dict[str, Any]]:
+    api = _api()
+    try:
+        data = api.get_liked_songs(limit=limit or 10000)
+    except Exception as exc:
+        raise YTMusicError(f"could not read liked songs: {exc}") from exc
+    tracks = data.get("tracks") if isinstance(data, dict) else data
+    return _items(tracks or [])
+
+
+def history_items(limit: int = 0) -> List[Dict[str, Any]]:
+    api = _api()
+    try:
+        data = api.get_history()
+    except Exception as exc:
+        raise YTMusicError(f"could not read listening history: {exc}") from exc
+    items = _items(data or [])
+    return items[:limit] if limit else items
+
+
+def playlist_id(value: str) -> str:
+    value = _text(value)
+    if not value:
+        return ""
+    parsed = urlparse(value)
+    if parsed.scheme or parsed.netloc:
+        return _text((parse_qs(parsed.query).get("list") or [""])[0])
+    return value
+
+
+def playlist_items(value: str, limit: int = 0) -> Tuple[str, List[Dict[str, Any]]]:
+    pid = playlist_id(value)
+    if not pid:
+        raise YTMusicError("not a YouTube Music playlist URL/ID (missing ?list=…)")
+    api = _api()
+    try:
+        data = api.get_playlist(pid, limit=limit or 10000)
+    except Exception as exc:
+        raise YTMusicError(f"could not read YouTube Music playlist: {exc}") from exc
+    tracks = data.get("tracks") if isinstance(data, dict) else data
+    name = _text((data.get("title") if isinstance(data, dict) else "") or "YouTube Music Playlist")
+    return name, _items(tracks or [])
+
+
+def library_playlists() -> List[Dict[str, str]]:
+    api = _api()
+    try:
+        rows = api.get_library_playlists(limit=1000)
+    except Exception as exc:
+        raise YTMusicError(f"could not read library playlists: {exc}") from exc
+    out = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        pid = _text(row.get("playlistId"))
+        title = _text(row.get("title"))
+        if pid and title:
+            out.append({"title": title, "playlist_id": pid})
+    return out
+
+
+def _walk_dicts(value: Any) -> Iterable[Dict[str, Any]]:
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from _walk_dicts(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_dicts(child)
+
+
+def _home_cards() -> List[Dict[str, str]]:
+    api = _api()
+    try:
+        rows = api.get_home(limit=20)
+    except Exception as exc:
+        raise YTMusicError(f"could not read YouTube Music home: {exc}") from exc
+    seen = set()
+    out: List[Dict[str, str]] = []
+    for row in _walk_dicts(rows):
+        pid = _text(row.get("playlistId"))
+        title = _text(row.get("title"))
+        if pid and title and pid not in seen:
+            seen.add(pid)
+            out.append({"title": title, "playlist_id": pid})
+    return out
+
+
+def _period_matches(title: str, period: str) -> bool:
+    low = title.casefold()
+    if "daily" in low:
+        return period == "daily"
+    if "weekly" in low:
+        return period == "weekly"
+    if any(word in low for word in ("discover", "supermix", "super mix")):
+        return True
+    if period == "weekly" and any(word in low for word in ("new release", "new music")):
+        return True
+    return False
+
+
+def home_discovery(period: str, limit: int = 0) -> List[Dict[str, Any]]:
+    """Read personalized home mixes matching daily/weekly discovery."""
+    selected: List[Dict[str, Any]] = []
+    seen = set()
+    for card in _home_cards():
+        if not _period_matches(card["title"], period):
+            continue
+        try:
+            tracks = _api().get_playlist(card["playlist_id"], limit=limit or 1000).get("tracks") or []
+        except Exception:
+            continue
+        for item in _items(tracks):
+            key = item.get("video_id") or item["query"].casefold()
+            if key not in seen:
+                seen.add(key)
+                selected.append(item)
+        if limit and len(selected) >= limit:
+            break
+    return selected[:limit] if limit else selected
+
+
+def _dedupe(items: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out, seen = [], set()
+    for item in items:
+        key = item.get("video_id") or item["query"].casefold()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+def generated_discovery(period: str, limit: int = 0) -> List[Dict[str, Any]]:
+    """Build a deterministic daily/weekly mix from history + liked songs."""
+    pool = _dedupe(history_items() + liked_items())
+    if not pool:
+        return []
+    today = dt.date.today()
+    week = today.isocalendar().week
+    seed_text = f"{period}:{today.isoformat() if period == 'daily' else today.year}-{week}"
+    seed = int(hashlib.sha1(seed_text.encode("utf-8")).hexdigest()[:16], 16)
+    rng = random.Random(seed)
+    rng.shuffle(pool)
+    target = limit or (50 if period == "daily" else 100)
+    return pool[:target]
+
+
+def discovery_items(period: str, mode: Optional[str] = None,
+                    limit: int = 0) -> List[Dict[str, Any]]:
+    period = (period or "daily").lower()
+    if period not in ("daily", "weekly"):
+        raise YTMusicError("discovery period must be 'daily' or 'weekly'")
+    mode = (mode or discovery_mode()).lower()
+    if mode not in DISCOVERY_MODES:
+        mode = DEFAULT_DISCOVERY_MODE
+    items: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    if mode in ("home", "both"):
+        try:
+            items.extend(home_discovery(period, limit=limit))
+        except YTMusicError as exc:
+            errors.append(str(exc))
+    if mode in ("generated", "both") and (not limit or len(items) < limit):
+        try:
+            items.extend(generated_discovery(period, limit=limit))
+        except YTMusicError as exc:
+            errors.append(str(exc))
+    items = _dedupe(items)
+    if limit:
+        items = items[:limit]
+    if not items and errors:
+        raise YTMusicError(errors[0])
+    return items

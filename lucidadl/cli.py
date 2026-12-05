@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 import os
 import sys
@@ -13,7 +14,7 @@ from typing import Dict, List, Optional, Tuple
 import click
 
 from . import __version__
-from . import api, organize, paths, progress, transcode, utils
+from . import api, organize, paths, progress, transcode, utils, ytmusic
 from .api import (LucidaClient, default_country, normalize_service, DOWNSCALE_CHOICES,
                   playlist_source, playlist_source_name, LUCIDA)
 from .downloader import preview_tracks, run_batch
@@ -210,8 +211,8 @@ def _service_opts(f):
                           "control). For a precise format + bitrate, prefer --to.")(f)
     f = click.option("-o", "--out", default=DEFAULT_OUT, help="Output folder.")(f)
     f = click.option("--organize/--flat", "organize_on", default=True,
-                     help="Sort by tags into Artists/<Artist>/<Album>/ (default); "
-                          "--flat = everything flat in <music folder>/Music/.")(f)
+                     help="Sort by metadata using the configured folder template "
+                          "(default); --flat = everything flat in <music folder>/Music/.")(f)
     f = click.option("-j", "--jobs", default=3, type=click.IntRange(1, 100),
                      help="Parallel downloads (1–100, def 3).")(f)
     f = click.option("--to", "to_fmt", default=None, type=click.Choice(transcode.CHOICES),
@@ -895,31 +896,235 @@ def playlist_file_cmd(file, name, check_matches, service, country, downscale, ou
         raise click.exceptions.Exit(1)
 
 
+# --- YouTube Music import / discovery ---------------------------------------
+
+def _ytmusic_items(items: List[Dict]) -> Tuple[List[str], List[Dict]]:
+    queries, tracks = [], []
+    for item in items:
+        query = str(item.get("query") or "").strip()
+        if not query:
+            continue
+        queries.append(query)
+        tracks.append({"artist": item.get("artist") or "",
+                       "title": item.get("title") or item.get("song_name") or query})
+    return queries, tracks
+
+
+def _ytmusic_download(name: str, items: List[Dict], source: str,
+                      service: str, country: Optional[str], downscale: str,
+                      out: str, hidden: bool, jobs: int, organize_on: bool,
+                      to_fmt: Optional[str], bitrate: Optional[str],
+                      keep_orig: bool, force: bool, aac_encoder: str) -> bool:
+    queries, tracks = _ytmusic_items(items)
+    if not queries:
+        click.secho("YouTube Music returned no usable tracks.", fg="yellow")
+        return False
+    click.secho(f'YouTube Music "{name}" — {len(queries)} track(s)', fg="cyan")
+    return asyncio.run(_download_playlist_items(
+        name, queries, source, service, country, downscale, out, hidden, jobs,
+        organize_on=organize_on, to_fmt=to_fmt, bitrate=bitrate,
+        keep_orig=keep_orig, force=force, tracks=tracks,
+        aac_encoder=aac_encoder,
+    ))
+
+
+def _ytmusic_fail(exc: Exception) -> None:
+    click.secho(f"✗ {exc}", fg="red")
+    raise click.exceptions.Exit(1)
+
+
+@cli.group("ytmusic")
+def ytmusic_group():
+    """YouTube Music: authenticated liked songs, playlists, and discovery."""
+
+
+@ytmusic_group.command("auth")
+@click.option("--headers-file", type=click.Path(exists=True, dir_okay=False),
+              default=None, help="File containing the browser request headers.")
+@click.option("--auth-file", "auth_file", type=click.Path(exists=True, dir_okay=False),
+              default=None, help="Existing ytmusicapi browser.json to copy.")
+def ytmusic_auth_cmd(headers_file, auth_file):
+    """Save YouTube Music browser auth for liked songs and discovery."""
+    if headers_file and auth_file:
+        raise click.UsageError("Choose either --headers-file or --auth-file, not both.")
+    try:
+        if auth_file:
+            path = ytmusic.save_auth_file(auth_file)
+        elif headers_file:
+            with open(headers_file, encoding="utf-8") as handle:
+                path = ytmusic.save_auth_headers(handle.read())
+        else:
+            click.echo("Open https://music.youtube.com in a browser, then copy the "
+                       "request headers for a music.youtube.com request.")
+            path = ytmusic.interactive_auth()
+    except ytmusic.YTMusicError as exc:
+        _ytmusic_fail(exc)
+        return
+    click.secho(f"✓ YouTube Music auth saved to {path}", fg="green")
+
+
+@ytmusic_group.command("playlists")
+def ytmusic_playlists_cmd():
+    """List your YouTube Music library playlists."""
+    try:
+        rows = ytmusic.library_playlists()
+    except ytmusic.YTMusicError as exc:
+        _ytmusic_fail(exc)
+        return
+    if not rows:
+        click.secho("No YouTube Music library playlists found.", fg="yellow")
+        return
+    for row in rows:
+        click.echo(f'{row["playlist_id"]}  {row["title"]}')
+
+
+@ytmusic_group.command("liked")
+@click.option("--limit", default=0, type=click.IntRange(0, 100000),
+              help="Maximum liked songs (0 = all).")
+@_service_opts
+def ytmusic_liked_cmd(limit, service, country, downscale, out, organize_on, jobs,
+                      to_fmt, bitrate, keep_orig, force, hidden, aac_encoder):
+    """Download your authenticated YouTube Music liked songs."""
+    try:
+        items = ytmusic.liked_items(limit=limit)
+    except ytmusic.YTMusicError as exc:
+        _ytmusic_fail(exc)
+        return
+    ok = _ytmusic_download(
+        "YouTube Music Liked Songs", items, "ytmusic://liked", service, country,
+        downscale, out, hidden, jobs, organize_on, to_fmt, bitrate, keep_orig,
+        force, aac_encoder)
+    if not ok:
+        raise click.exceptions.Exit(1)
+
+
+@ytmusic_group.command("playlist")
+@click.argument("url")
+@click.option("--limit", default=0, type=click.IntRange(0, 100000),
+              help="Maximum tracks (0 = all).")
+@_service_opts
+def ytmusic_playlist_cmd(url, limit, service, country, downscale, out, organize_on,
+                         jobs, to_fmt, bitrate, keep_orig, force, hidden, aac_encoder):
+    """Download a private/library YouTube Music playlist by URL or playlist ID."""
+    try:
+        name, items = ytmusic.playlist_items(url, limit=limit)
+    except ytmusic.YTMusicError as exc:
+        _ytmusic_fail(exc)
+        return
+    ok = _ytmusic_download(
+        name, items, f"ytmusic://playlist/{ytmusic.playlist_id(url)}", service,
+        country, downscale, out, hidden, jobs, organize_on, to_fmt, bitrate,
+        keep_orig, force, aac_encoder)
+    if not ok:
+        raise click.exceptions.Exit(1)
+
+
+def _ytmusic_discovery(period: str, mode: Optional[str], limit: int,
+                       service: str, country: Optional[str], downscale: str,
+                       out: str, hidden: bool, jobs: int, organize_on: bool,
+                       to_fmt: Optional[str], bitrate: Optional[str],
+                       keep_orig: bool, force: bool, aac_encoder: str) -> None:
+    today = dt.date.today()
+    if period == "weekly":
+        year, week, _ = today.isocalendar()
+        label = f"Weekly {year}-W{week:02d}"
+        source = f"ytmusic://weekly/{year}-W{week:02d}"
+    else:
+        label = f"Daily {today.isoformat()}"
+        source = f"ytmusic://daily/{today.isoformat()}"
+    try:
+        items = ytmusic.discovery_items(period, mode=mode, limit=limit)
+    except ytmusic.YTMusicError as exc:
+        _ytmusic_fail(exc)
+        return
+    ok = _ytmusic_download(
+        f"YouTube Music {label}", items, source, service, country, downscale, out,
+        hidden, jobs, organize_on, to_fmt, bitrate, keep_orig, force, aac_encoder)
+    if not ok:
+        raise click.exceptions.Exit(1)
+
+
+@ytmusic_group.command("daily")
+@click.option("--mode", type=click.Choice(list(ytmusic.DISCOVERY_MODES)), default=None,
+              help="home, generated, or both (default: config).")
+@click.option("--limit", default=0, type=click.IntRange(0, 100000),
+              help="Maximum tracks (0 = default for the mode).")
+@_service_opts
+def ytmusic_daily_cmd(mode, limit, service, country, downscale, out, organize_on,
+                      jobs, to_fmt, bitrate, keep_orig, force, hidden, aac_encoder):
+    """Download today's YouTube Music discovery mix."""
+    _ytmusic_discovery("daily", mode, limit, service, country, downscale, out, hidden,
+                       jobs, organize_on, to_fmt, bitrate, keep_orig, force, aac_encoder)
+
+
+@ytmusic_group.command("weekly")
+@click.option("--mode", type=click.Choice(list(ytmusic.DISCOVERY_MODES)), default=None,
+              help="home, generated, or both (default: config).")
+@click.option("--limit", default=0, type=click.IntRange(0, 100000),
+              help="Maximum tracks (0 = default for the mode).")
+@_service_opts
+def ytmusic_weekly_cmd(mode, limit, service, country, downscale, out, organize_on,
+                       jobs, to_fmt, bitrate, keep_orig, force, hidden, aac_encoder):
+    """Download this week's YouTube Music discovery mix."""
+    _ytmusic_discovery("weekly", mode, limit, service, country, downscale, out, hidden,
+                       jobs, organize_on, to_fmt, bitrate, keep_orig, force, aac_encoder)
+
+
 # --- config -----------------------------------------------------------------
 
 @cli.command("config")
 @click.option("--music", "music", default=None,
               help="Set the download folder (saved). E.g. \"D:/Music\".")
-def config_cmd(music):
-    """Show/edit the configuration (music folder, data paths)."""
+@click.option("--folder-format", default=None,
+              help="Metadata path template for albums/tracks. Placeholders: "
+                   "{album-artist}, {year}, {album}, {track-number}, {song-name}, "
+                   "{featured-artist}.")
+@click.option("--playlist-folder-format", default=None,
+              help="Metadata path template for playlists. Adds {playlist}.")
+@click.option("--ytmusic-discovery", type=click.Choice(list(ytmusic.DISCOVERY_MODES)),
+              default=None, help="YouTube Music discovery source: home, generated, or both.")
+def config_cmd(music, folder_format, playlist_folder_format, ytmusic_discovery):
+    """Show/edit the configuration (music folder, folder templates, data paths)."""
+    cfg = paths.load_config()
+    changed = False
     if music:
         newdir = paths.set_music_dir(music)
+        cfg = paths.load_config()
         try:
             os.makedirs(newdir, exist_ok=True)
         except Exception as e:
             click.secho(f"⚠ couldn't create: {e}", fg="yellow")
         click.secho(f"✓ Music folder → {newdir}", fg="green")
+    if folder_format is not None:
+        if not folder_format.strip():
+            raise click.UsageError("--folder-format cannot be empty.")
+        cfg["folder_format"] = folder_format.strip()
+        changed = True
+    if playlist_folder_format is not None:
+        if not playlist_folder_format.strip():
+            raise click.UsageError("--playlist-folder-format cannot be empty.")
+        cfg["playlist_folder_format"] = playlist_folder_format.strip()
+        changed = True
+    if ytmusic_discovery is not None:
+        cfg["ytmusic_discovery"] = ytmusic_discovery
+        changed = True
+    if changed:
+        paths.save_config(cfg)
+        click.secho("✓ Configuration updated", fg="green")
     click.echo(f"Music       : {paths.default_music_dir()}")
+    click.echo(f"Albums path : {organize.folder_format()}")
+    click.echo(f"Playlists   : {organize.playlist_folder_format()}")
+    click.echo(f"Discovery   : {ytmusic.discovery_mode()}")
+    click.echo(f"YT auth     : {paths.YTMUSIC_AUTH_PATH}")
     click.echo(f"Data        : {paths.DATA_DIR}")
     click.echo(f"State/dedup : {paths.STATE_PATH}")
     click.echo(f"Log         : {paths.LOG_PATH}")
     click.echo(f"Failures    : {paths.FAILED_PATH}")
-    click.echo(f"Playlist    : {paths.PLAYLIST_TEXT_PATH}")
     click.echo(f"Playlist run: {paths.PLAYLIST_RUN_PATH}")
     click.echo(f"Config      : {paths.CONFIG_PATH}")
-    if not music:
-        click.secho("Tip: `lucida config --music \"D:/Music\"` to change the folder "
-                    "(or the LUCIDADL_MUSIC variable).", fg="cyan")
+    if not any((music, folder_format, playlist_folder_format, ytmusic_discovery)):
+        click.secho("Tip: `lucida config --music \"D:/Music\"` and "
+                    "`lucida config --folder-format ...` change saved settings.", fg="cyan")
 
 
 # --- setup / doctor / debug -------------------------------------------------

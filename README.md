@@ -216,11 +216,45 @@ If a playlist is interrupted, `lucida retry` resumes it with its original folder
 settings, and track numbers. Existing files are skipped, and the `.m3u8` is rebuilt when
 the run finishes. Repeating the same song at two different positions is supported.
 
-Only public playlists are read: lucidadl does not connect to or modify a streaming
-account. Deezer, Amazon Music, and Qobuz are read directly; short Spotify and TIDAL
-lists use their fast public players. Apple Music, YouTube, SoundCloud, and longer
-Spotify/TIDAL lists automatically use a headless browser to load every public position.
-The import stops with a clear error instead of accepting a known partial list.
+Only public playlists are read by `lucida playlist`: lucidadl does not connect to or
+modify a streaming account. Deezer, Amazon Music, and Qobuz are read directly; short
+Spotify and TIDAL lists use their fast public players. Apple Music, YouTube, SoundCloud,
+and longer Spotify/TIDAL lists automatically use a headless browser to load every public
+position. The import stops with a clear error instead of accepting a known partial list.
+
+### 4. YouTube Music account, liked songs, and discovery
+
+Authenticated YouTube Music support uses `ytmusicapi`. Save browser headers once:
+
+```bash
+lucida ytmusic auth
+# or import an existing ytmusicapi browser.json:
+lucida ytmusic auth --auth-file "C:/path/to/browser.json"
+```
+
+Then import your library without exposing your password to lucidadl:
+
+```bash
+lucida ytmusic playlists                 # list library playlist IDs/titles
+lucida ytmusic liked                     # liked songs
+lucida ytmusic playlist "https://music.youtube.com/playlist?list=..."  # private/library playlist
+lucida ytmusic daily                     # today's discovery
+lucida ytmusic weekly                    # this week's discovery
+```
+
+Discovery can use YouTube Music's own home shelves, a generated mix from your history and
+liked songs, or both:
+
+```bash
+lucida ytmusic daily --mode home
+lucida ytmusic daily --mode generated --limit 40
+lucida ytmusic weekly --mode both
+lucida config --ytmusic-discovery both   # saved default
+```
+
+The auth file is stored at `<data dir>/ytmusic_auth.json`; `lucida config` prints the exact
+path. YouTube Music import resolves each track through lucida.to, so the usual `--to`,
+`--bitrate`, `--aac-encoder`, `--jobs`, `--out`, and `--organize` options apply.
 
 ## Interactive menu
 
@@ -253,19 +287,30 @@ which lucidadl is launched:
 
 ```text
 music/
-├── Artists/
-│   └── Artist/
-│       └── Album/
+├── Artist/
+│   └── 2001 - Album/
+│       └── 01 - Track.flac
 └── Playlists/
     └── Playlist name/
         ├── 01 - Track.flac
         └── Playlist name.m3u8
 ```
 
-Change the main folder permanently or for one run:
+The album/track path is a metadata template. The default is
+`{album-artist}/{year} - {album}/{track-number} - {song-name} "Ft. {featured-artist}"`;
+playlists use `Playlists/{playlist}/{track-number} - {song-name}`. Available placeholders:
+`{artist}`, `{album-artist}`, `{album}`, `{year}`, `{track-number}`, `{song-name}`,
+`{title}`, `{featured-artist}`, `{disc-number}`, and `{playlist}`.
+
+Change the main folder, templates, or discovery source permanently:
 
 ```bash
 lucida config --music "D:/Music"
+lucida config --folder-format "{album-artist}/{album}/{track-number} - {song-name}"
+lucida config --playlist-folder-format "Playlists/{playlist}/{track-number} - {song-name}"
+lucida config --ytmusic-discovery both
+
+# one-run override of the output folder
 lucida track "Artist - Title" --out "E:/Temporary music"
 ```
 
