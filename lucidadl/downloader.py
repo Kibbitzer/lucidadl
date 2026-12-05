@@ -238,8 +238,7 @@ async def _download_target(client, state, target, country, out, dedup, organize_
     log = reporter.log
     # For a playlist, dedup is scoped to the playlist folder: a track already in
     # Artists/ (or another playlist) is still fetched into THIS playlist if it's missing.
-    under = (os.path.join(out, organize.PLAYLISTS_DIR, utils.sanitize(collection))
-             if collection else None)
+    under = organize.playlist_dir(out, collection) if collection else None
     state_key = url
     task_key = url
     if collection and target.get("track_no"):
@@ -321,7 +320,8 @@ async def _download_target(client, state, target, country, out, dedup, organize_
             try:
                 converted.append(await asyncio.to_thread(
                     transcode.transcode, fp, tx["fmt"], tx.get("bitrate"),
-                    tx.get("keep", False), lambda *_: None))
+                    tx.get("keep", False), lambda *_: None,
+                    tx.get("aac_encoder", "aac")))
             except Exception as e:
                 log(f"  ⚠ transcode failed ({os.path.basename(fp)}): {e}")
                 converted.append(fp)

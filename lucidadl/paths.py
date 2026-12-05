@@ -47,6 +47,7 @@ LOG_PATH = str(DATA_DIR / "run.log")               # last run's log (fixed, not 
 FAILED_PATH = str(DATA_DIR / "failed.txt")         # last run's failures (for `retry`)
 PLAYLIST_RUN_PATH = str(DATA_DIR / "playlist-run.json")  # resumable last playlist run
 PLAYLIST_TEXT_PATH = str(DATA_DIR / "playlist.txt")      # last extracted track list
+YTMUSIC_AUTH_PATH = str(DATA_DIR / "ytmusic_auth.json")  # ytmusicapi browser headers
 
 
 # --- user config (persisted) ------------------------------------------------

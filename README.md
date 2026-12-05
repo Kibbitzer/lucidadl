@@ -216,11 +216,49 @@ If a playlist is interrupted, `lucida retry` resumes it with its original folder
 settings, and track numbers. Existing files are skipped, and the `.m3u8` is rebuilt when
 the run finishes. Repeating the same song at two different positions is supported.
 
-Only public playlists are read: lucidadl does not connect to or modify a streaming
-account. Deezer, Amazon Music, and Qobuz are read directly; short Spotify and TIDAL
-lists use their fast public players. Apple Music, YouTube, SoundCloud, and longer
-Spotify/TIDAL lists automatically use a headless browser to load every public position.
-The import stops with a clear error instead of accepting a known partial list.
+Only public playlists are read by `lucida playlist`: lucidadl does not connect to or
+modify a streaming account. Deezer, Amazon Music, and Qobuz are read directly; short
+Spotify and TIDAL lists use their fast public players. Apple Music, YouTube, SoundCloud,
+and longer Spotify/TIDAL lists automatically use a headless browser to load every public
+position. The import stops with a clear error instead of accepting a known partial list.
+
+### 4. YouTube Music account, liked songs, and discovery
+
+Authenticated YouTube Music support uses `ytmusicapi`. The easiest way is live browser
+login: lucidadl opens Chromium, you sign in to music.youtube.com, then press Enter and it
+copies the session cookies into the local ytmusicapi auth file.
+
+```bash
+lucida ytmusic auth
+# manual alternatives:
+lucida ytmusic auth --paste
+lucida ytmusic auth --headers-file "C:/path/to/headers.txt"
+lucida ytmusic auth --auth-file "C:/path/to/browser.json"
+```
+
+Then import your library without exposing your password to lucidadl:
+
+```bash
+lucida ytmusic playlists                 # list library playlist IDs/titles
+lucida ytmusic liked                     # liked songs
+lucida ytmusic playlist "https://music.youtube.com/playlist?list=..."  # private/library playlist
+lucida ytmusic daily                     # today's discovery
+lucida ytmusic weekly                    # this week's discovery
+```
+
+Discovery can use YouTube Music's own home shelves, a generated mix from your history and
+liked songs, or both:
+
+```bash
+lucida ytmusic daily --mode home
+lucida ytmusic daily --mode generated --limit 40
+lucida ytmusic weekly --mode both
+lucida config --ytmusic-discovery both   # saved default
+```
+
+The auth file is stored at `<data dir>/ytmusic_auth.json`; `lucida config` prints the exact
+path. YouTube Music import resolves each track through lucida.to, so the usual `--to`,
+`--bitrate`, `--aac-encoder`, `--jobs`, `--out`, and `--organize` options apply.
 
 ## Interactive menu
 
@@ -253,19 +291,30 @@ which lucidadl is launched:
 
 ```text
 music/
-├── Artists/
-│   └── Artist/
-│       └── Album/
+├── Artist/
+│   └── 2001 - Album/
+│       └── 01 - Track.flac
 └── Playlists/
     └── Playlist name/
         ├── 01 - Track.flac
         └── Playlist name.m3u8
 ```
 
-Change the main folder permanently or for one run:
+The album/track path is a metadata template. The default is
+`{album-artist}/{year} - {album}/{track-number} - {song-name} "Ft. {featured-artist}"`;
+playlists use `Playlists/{playlist}/{track-number} - {song-name}`. Available placeholders:
+`{artist}`, `{album-artist}`, `{album}`, `{year}`, `{track-number}`, `{song-name}`,
+`{title}`, `{featured-artist}`, `{disc-number}`, and `{playlist}`.
+
+Change the main folder, templates, or discovery source permanently:
 
 ```bash
 lucida config --music "D:/Music"
+lucida config --folder-format "{album-artist}/{album}/{track-number} - {song-name}"
+lucida config --playlist-folder-format "Playlists/{playlist}/{track-number} - {song-name}"
+lucida config --ytmusic-discovery both
+
+# one-run override of the output folder
 lucida track "Artist - Title" --out "E:/Temporary music"
 ```
 
@@ -275,6 +324,11 @@ ffmpeg executable:
 ```bash
 lucida album "Artist - Album" --to mp3 --bitrate 320k --jobs 8
 ```
+
+For AAC/M4A output, the default encoder is ffmpeg's native `aac`. To use `libfdk_aac`
+(requires an ffmpeg build compiled with `--enable-libfdk-aac`), pass
+`--aac-encoder libfdk_aac`. You can point lucidadl at a custom ffmpeg binary with
+`LUCIDADL_FFMPEG=/path/to/ffmpeg`.
 
 If conversion fails, the source audio is kept and the item is reported as failed rather
 than silently counted as a success.
@@ -287,6 +341,7 @@ Useful download options:
 | `-s, --service` | Search service: `qobuz`, `amazon`, or `grilledcheese` |
 | `--to FORMAT` | Local conversion to MP3, AAC/M4A, Opus, Ogg, FLAC, or WAV |
 | `--bitrate RATE` | Conversion bitrate such as `320k` or `192k` |
+| `--aac-encoder ENC` | AAC encoder for `--to aac/m4a`: `aac` (default) or `libfdk_aac` (needs ffmpeg built with libfdk-aac) |
 | `--keep-original` | Keep the source FLAC after conversion |
 | `--flat` | Place files under `Music/` instead of organizing from tags |
 | `--force` | Ignore download history and fetch the item again |
