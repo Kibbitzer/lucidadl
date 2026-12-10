@@ -1385,6 +1385,7 @@ def home_discovery(period: str, limit: int = 0) -> List[Dict[str, Any]]:
                 first_error = exc
             continue
         for item in _items(tracks):
+            item["source"] = card["title"]
             key = item.get("video_id") or item["query"].casefold()
             if key not in seen:
                 seen.add(key)
@@ -1427,7 +1428,10 @@ def generated_discovery(period: str, limit: int = 0) -> List[Dict[str, Any]]:
     rng = random.Random(seed)
     rng.shuffle(pool)
     target = limit or (50 if period == "daily" else 100)
-    return pool[:target]
+    items = pool[:target]
+    for item in items:
+        item["source"] = "Generated mix"
+    return items
 
 
 def discovery_items(period: str, mode: Optional[str] = None,
@@ -1458,3 +1462,12 @@ def discovery_items(period: str, mode: Optional[str] = None,
             raise next((e for e in errors if _signed_out(e)), errors[0])
         raise YTMusicError("no discovery tracks found")
     return items
+
+
+def source_counts(items: Iterable[Dict[str, Any]]) -> List[Tuple[str, int]]:
+    """Count discovery items per source, in first-seen order."""
+    counts: Dict[str, int] = {}
+    for item in items or []:
+        name = item.get("source") or "Unknown"
+        counts[name] = counts.get(name, 0) + 1
+    return list(counts.items())

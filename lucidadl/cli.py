@@ -1116,7 +1116,8 @@ def _ytmusic_discovery(period: str, mode: Optional[str], limit: int,
                        service: str, country: Optional[str], downscale: str,
                        out: str, hidden: bool, jobs: int, organize_on: bool,
                        to_fmt: Optional[str], bitrate: Optional[str],
-                       keep_orig: bool, force: bool, aac_encoder: str) -> None:
+                       keep_orig: bool, force: bool, aac_encoder: str,
+                       yes: bool = False) -> None:
     today = dt.date.today()
     if period == "weekly":
         year, week, _ = today.isocalendar()
@@ -1135,6 +1136,13 @@ def _ytmusic_discovery(period: str, mode: Optional[str], limit: int,
     except ytmusic.YTMusicError as exc:
         _ytmusic_fail(exc)
         return
+    if items:
+        counts = ytmusic.source_counts(items)
+        click.echo(f"{len(items)} track(s) from {len(counts)} source(s):")
+        for name, count in counts:
+            click.echo(f"  {count:>3}  {name}")
+        if sys.stdin.isatty() and not yes:
+            click.confirm("Download these tracks?", default=True, abort=True)
     ok = _ytmusic_download(
         f"YouTube Music {label}", items, source, service, country, downscale, out,
         hidden, jobs, organize_on, to_fmt, bitrate, keep_orig, force, aac_encoder)
@@ -1147,12 +1155,15 @@ def _ytmusic_discovery(period: str, mode: Optional[str], limit: int,
               help="home, generated, or both (default: config).")
 @click.option("--limit", default=0, type=click.IntRange(0, 100000),
               help="Maximum tracks (0 = default for the mode).")
+@click.option("-y", "--yes", "yes", is_flag=True,
+              help="Skip the pre-download confirmation.")
 @_service_opts
-def ytmusic_daily_cmd(mode, limit, service, country, downscale, out, organize_on,
+def ytmusic_daily_cmd(mode, limit, yes, service, country, downscale, out, organize_on,
                       jobs, to_fmt, bitrate, keep_orig, force, hidden, aac_encoder):
     """Download today's YouTube Music discovery mix."""
     _ytmusic_discovery("daily", mode, limit, service, country, downscale, out, hidden,
-                       jobs, organize_on, to_fmt, bitrate, keep_orig, force, aac_encoder)
+                       jobs, organize_on, to_fmt, bitrate, keep_orig, force, aac_encoder,
+                       yes=yes)
 
 
 @ytmusic_group.command("weekly")
@@ -1160,12 +1171,15 @@ def ytmusic_daily_cmd(mode, limit, service, country, downscale, out, organize_on
               help="home, generated, or both (default: config).")
 @click.option("--limit", default=0, type=click.IntRange(0, 100000),
               help="Maximum tracks (0 = default for the mode).")
+@click.option("-y", "--yes", "yes", is_flag=True,
+              help="Skip the pre-download confirmation.")
 @_service_opts
-def ytmusic_weekly_cmd(mode, limit, service, country, downscale, out, organize_on,
+def ytmusic_weekly_cmd(mode, limit, yes, service, country, downscale, out, organize_on,
                        jobs, to_fmt, bitrate, keep_orig, force, hidden, aac_encoder):
     """Download this week's YouTube Music discovery mix."""
     _ytmusic_discovery("weekly", mode, limit, service, country, downscale, out, hidden,
-                       jobs, organize_on, to_fmt, bitrate, keep_orig, force, aac_encoder)
+                       jobs, organize_on, to_fmt, bitrate, keep_orig, force, aac_encoder,
+                       yes=yes)
 
 
 # --- config -----------------------------------------------------------------

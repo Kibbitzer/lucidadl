@@ -114,6 +114,14 @@ class DedupeTests(unittest.TestCase):
         out = ytmusic._dedupe(items)
         self.assertEqual([i["query"] for i in out], ["A - One", "B - Two"])
 
+    def test_keeps_first_item_and_its_source(self):
+        items = [
+            {"video_id": "1", "query": "A - One", "source": "Daily Mix"},
+            {"video_id": "1", "query": "A - One Again", "source": "Discover Mix"},
+        ]
+        out = ytmusic._dedupe(items)
+        self.assertEqual([i["source"] for i in out], ["Daily Mix"])
+
 
 class PeriodMatchesTests(unittest.TestCase):
     def test_daily_and_weekly(self):
@@ -205,6 +213,11 @@ class GeneratedDiscoveryTests(unittest.TestCase):
                 mock.patch.object(ytmusic, "liked_items", return_value=[a, b]):
             out = ytmusic.generated_discovery("daily")
         self.assertEqual(sorted(i["video_id"] for i in out), ["v1", "v2"])
+
+    def test_items_tagged_generated_mix(self):
+        out = ytmusic.generated_discovery("daily", limit=7)
+        self.assertEqual(len(out), 7)
+        self.assertEqual({i["source"] for i in out}, {"Generated mix"})
 
 
 class DiscoveryItemsTests(unittest.TestCase):
@@ -333,6 +346,17 @@ class HomeDiscoveryTests(unittest.TestCase):
         self.assertEqual([i["video_id"] for i in items],
                          ["v1", _MIX_PREFIX + "P1", _MIX_PREFIX + "P2"])
 
+    def test_items_carry_card_title_as_source(self):
+        shared = {"title": "Shared", "videoId": "v1"}
+        api = mock.Mock()
+        api.get_playlist.side_effect = lambda pid, limit=None: {
+            "tracks": [shared, {"title": "Only", "videoId": "v" + pid}]}
+        cards = [{"playlist_id": _MIX_PREFIX + "P1", "title": "Daily Mix"},
+                 {"playlist_id": _MIX_PREFIX + "P2", "title": "Discover Mix"}]
+        items = self._run(cards, api)
+        self.assertEqual([i["source"] for i in items],
+                         ["Daily Mix", "Daily Mix", "Discover Mix"])
+
     def test_honors_limit(self):
         api = mock.Mock()
         api.get_playlist.side_effect = lambda pid, limit=None: {
@@ -449,6 +473,25 @@ class HomeDiscoveryTests(unittest.TestCase):
             self._run(cards, api)
         self.assertIn("try --mode generated or both", str(ctx.exception))
         api.get_playlist.assert_not_called()
+
+
+class SourceCountsTests(unittest.TestCase):
+    def test_groups_in_first_seen_order(self):
+        items = [{"source": "Daily Mix"}, {"source": "Generated mix"},
+                 {"source": "Daily Mix"}, {"source": "Discover Mix"}]
+        self.assertEqual(ytmusic.source_counts(items),
+                         [("Daily Mix", 2), ("Generated mix", 1),
+                          ("Discover Mix", 1)])
+
+    def test_missing_or_empty_source_is_unknown(self):
+        items = [{}, {"source": ""}, {"source": None},
+                 {"source": "Daily Mix"}, {"source": ""}]
+        self.assertEqual(ytmusic.source_counts(items),
+                         [("Unknown", 4), ("Daily Mix", 1)])
+
+    def test_empty(self):
+        self.assertEqual(ytmusic.source_counts([]), [])
+        self.assertEqual(ytmusic.source_counts(None), [])
 
 
 class ApiReadTests(unittest.TestCase):

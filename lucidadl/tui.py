@@ -774,6 +774,17 @@ def _ytmusic_action(s, console, cli, questionary) -> bool:
                 label = f"Daily {today.isoformat()}"
                 source = f"ytmusic://daily/{today.isoformat()}"
             items = ytmusic.discovery_items(period, mode=mode, limit=limit)
+            if not items:
+                console.print("[yellow]No discovery tracks found.[/]")
+                return True
+            counts = ytmusic.source_counts(items)
+            console.print(f"{len(items)} track(s) from {len(counts)} source(s):")
+            for name, count in counts:
+                console.print(f"  {count:>3}  {name}")
+            confirmed = questionary.confirm("Download these tracks?",
+                                            default=True).ask()
+            if not confirmed:
+                return True
             _dl(f"YouTube Music {label}", items, source)
     except ytmusic.YTMusicError as e:
         console.print(f"[red]✗ {e}[/]")
