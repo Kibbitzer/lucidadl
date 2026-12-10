@@ -37,6 +37,8 @@ dependencies = [
     "ytmusicapi>=1.10",
     "rich>=13.0",
     "questionary>=2.0",
+    "yt-dlp>=2024.1.1",
+    "secretstorage>=3.3; sys_platform == 'linux'",
 ]
 
 [project.scripts]

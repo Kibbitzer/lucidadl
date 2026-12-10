@@ -224,16 +224,45 @@ position. The import stops with a clear error instead of accepting a known parti
 
 ### 4. YouTube Music account, liked songs, and discovery
 
-Authenticated YouTube Music support uses `ytmusicapi`. The easiest way is live browser
-login: lucidadl opens Chromium, you sign in to music.youtube.com, then press Enter and it
-copies the session cookies into the local ytmusicapi auth file.
+Authenticated YouTube Music support uses `ytmusicapi`. Recommended: import cookies from a
+browser where you are already signed in to music.youtube.com. Cookies are read locally
+(via `yt-dlp`) and never printed:
 
 ```bash
-lucida ytmusic auth
-# manual alternatives:
+lucida ytmusic auth --from-browser chrome
+```
+
+Supported: chrome, chromium, brave, edge, firefox, vivaldi, opera, safari, zen, helium.
+You must be logged in to music.youtube.com in that browser. If the default profile is not
+the one with your Google login, pass its folder with `--browser-profile`:
+
+```bash
+lucida ytmusic auth --from-browser firefox --browser-profile "/path/to/profile"
+```
+
+Fallbacks: live browser login (opens Chromium), paste, or header/auth files:
+
+```bash
+lucida ytmusic auth --live
 lucida ytmusic auth --paste
 lucida ytmusic auth --headers-file "C:/path/to/headers.txt"
 lucida ytmusic auth --auth-file "C:/path/to/browser.json"
+```
+
+For a durable login that survives cookie rotation, use `--oauth` (it stores a refresh token):
+
+```bash
+lucida ytmusic auth --oauth
+```
+
+This needs a Google Cloud OAuth client of type "Desktop app": create one at
+console.cloud.google.com and enable the "YouTube Data API v3". Pass `--client-id` and
+`--client-secret`, or set the config keys `ytmusic_oauth_client_id` and
+`ytmusic_oauth_client_secret` (env `YTMUSIC_CLIENT_ID` / `YTMUSIC_CLIENT_SECRET` also work).
+Consent runs in your normal browser:
+
+```bash
+lucida ytmusic auth --client-id ID --client-secret SECRET --oauth
 ```
 
 Then import your library without exposing your password to lucidadl:

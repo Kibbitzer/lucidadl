@@ -9,16 +9,18 @@ is rendered by the rich reporter in :mod:`lucidadl.progress`.
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import os
 import sys
 
-from . import paths, transcode
+from . import organize, paths, transcode, ytmusic
 from .session import load_clearance
 
 _TO_NONE = "(none — keep the source format)"
 _SERVICES = ["qobuz", "amazon", "grilledcheese"]
+_AAC_ENCODERS = ["aac", "libfdk_aac"]
 # actions whose output is worth reading before the menu redraws (we pause after them)
-_PAUSE_AFTER = {"download", "playlist", "batch", "retry", "tools", "onboarding"}
+_PAUSE_AFTER = {"download", "ytmusic", "playlist", "batch", "retry", "tools", "onboarding"}
 
 
 def _isatty(stream) -> bool:
@@ -47,6 +49,9 @@ def _settings() -> dict:
         jobs = max(1, min(100, int(cfg.get("jobs", 3) or 3)))
     except (TypeError, ValueError):
         jobs = 3
+    aac_encoder = cfg.get("aac_encoder") or "aac"
+    if aac_encoder not in _AAC_ENCODERS:
+        aac_encoder = "aac"
     return {
         "jobs": jobs,
         "service": cfg.get("service") if cfg.get("service") in _SERVICES else "qobuz",
@@ -54,12 +59,15 @@ def _settings() -> dict:
         "bitrate": cfg.get("bitrate") or None,
         "force": bool(cfg.get("force", False)),
         "keep_orig": bool(cfg.get("keep_orig", False)),
+        "aac_encoder": aac_encoder,
+        "ytmusic_discovery": ytmusic.discovery_mode(),
     }
 
 
 def _save_settings(s: dict) -> None:
     cfg = paths.load_config()
-    for k in ("jobs", "service", "to", "bitrate", "force", "keep_orig"):
+    for k in ("jobs", "service", "to", "bitrate", "force", "keep_orig",
+              "aac_encoder", "ytmusic_discovery"):
         cfg[k] = s[k]
     paths.save_config(cfg)
 
@@ -72,6 +80,8 @@ def _to_label(s: dict) -> str:
 
 def _opts_line(s: dict) -> str:
     bits = [f"{s['jobs']} concurrent downloads", s["service"], _to_label(s)]
+    if s["to"] in ("aac", "m4a"):
+        bits.append(f"AAC: {s['aac_encoder']}")
     if s["force"]:
         bits.append("force")
     if s["keep_orig"]:
@@ -85,6 +95,21 @@ def _ask_text(questionary, message: str, instruction: str = "", default: str = "
     """Text prompt that collapses cancel/empty/whitespace into '' (caller returns)."""
     v = questionary.text(message, instruction=instruction, default=default).ask()
     return (v or "").strip()
+
+
+def _ask_password(questionary, message: str) -> str:
+    """Hidden prompt that collapses cancel/empty/whitespace into '' (caller falls back)."""
+    v = questionary.password(message).ask()
+    return (v or "").strip() if isinstance(v, str) else ""
+
+
+def _ask_limit(questionary) -> int | None:
+    """Ask for a max-tracks limit (0 = all); None when cancelled or invalid."""
+    v = _ask_text(questionary, "Maximum tracks:",
+                  "(0 = all; empty = back)", default="0")
+    if not v or not v.isdigit():
+        return None
+    return int(v)
 
 
 def _open_path(path: str, console) -> None:
@@ -166,6 +191,7 @@ def run() -> None:
         menu += [
             Choice("⬇   Download music", "download"),
             Choice("🎶  Playlists — streaming link or an edited list", "playlist"),
+            Choice("📻  YouTube Music (liked / playlists / albums / discovery)", "ytmusic"),
             Choice("📄  Download from a .txt file", "batch"),
         ]
         failed = cli._read_failed()
@@ -217,7 +243,7 @@ def _dispatch(action, s, console, cli, questionary) -> bool:
             items, kind, s["service"], None, "original", out, hidden=False,
             jobs=s["jobs"], dedup=dedup, organize_on=True, to_fmt=s["to"],
             bitrate=s["bitrate"], keep_orig=s["keep_orig"], collection=collection,
-            force=s["force"],
+            force=s["force"], aac_encoder=s.get("aac_encoder", "aac"),
         ))
         _show_run_summary(result, out, console)
         return result
@@ -227,6 +253,9 @@ def _dispatch(action, s, console, cli, questionary) -> bool:
 
     if action == "download":
         return _download_action(s, console, cli, questionary, go)
+
+    if action == "ytmusic":
+        return _ytmusic_action(s, console, cli, questionary)
 
     if action == "track":
         q = _ask_text(questionary, "Track or URL:",
@@ -295,7 +324,8 @@ def _dispatch(action, s, console, cli, questionary) -> bool:
                 url, mode == "list", s["service"], None, "original", out,
                 hidden=False, jobs=s["jobs"], organize_on=True, to_fmt=s["to"],
                 bitrate=s["bitrate"], keep_orig=s["keep_orig"], force=s["force"],
-                check_matches=mode == "check"))
+                check_matches=mode == "check",
+                aac_encoder=s.get("aac_encoder", "aac")))
         elif mode == "check":
             asyncio.run(cli._check_playlist_matches(
                 name, items, s["service"], None, hidden=False, jobs=s["jobs"],
@@ -304,7 +334,8 @@ def _dispatch(action, s, console, cli, questionary) -> bool:
             asyncio.run(cli._download_playlist_items(
                 name, items, file_path, s["service"], None, "original", out,
                 hidden=False, jobs=s["jobs"], organize_on=True, to_fmt=s["to"],
-                bitrate=s["bitrate"], keep_orig=s["keep_orig"], force=s["force"]))
+                bitrate=s["bitrate"], keep_orig=s["keep_orig"], force=s["force"],
+                aac_encoder=s.get("aac_encoder", "aac")))
         return True
 
     if action == "batch":
@@ -326,6 +357,7 @@ def _dispatch(action, s, console, cli, questionary) -> bool:
             items, s["service"], None, "original", out, hidden=False, jobs=s["jobs"],
             organize_on=True, to_fmt=s["to"], bitrate=s["bitrate"],
             keep_orig=s["keep_orig"], force=s["force"],
+            aac_encoder=s.get("aac_encoder", "aac"),
         ))
         _show_run_summary(result, out, console)
         return True
@@ -494,6 +526,262 @@ def _batch_action(console, cli, questionary, go) -> bool:
     return True
 
 
+# --- YouTube Music: pick a library entry without exposing its ID -----------
+
+def _yt_playlist_choices(Choice, rows, id_key="playlist_id"):
+    """Choices showing titles only; the ID stays in the hidden value."""
+    return [Choice(row["title"], row[id_key]) for row in rows]
+
+
+def _yt_pick_playlist(questionary, rows, message, id_key="playlist_id"):
+    """Select a library entry from a list of names; return its hidden ID."""
+    from questionary import Choice
+    choices = _yt_playlist_choices(Choice, rows, id_key) + [Choice("← Back", "back")]
+    pick = questionary.select(message, choices=choices).ask()
+    return None if pick in (None, "back") else pick
+
+
+def _yt_search_my_playlists(questionary, rows, console, id_key="playlist_id",
+                            label="playlists"):
+    """Filter library entries by a typed query; return the hidden ID or None."""
+    from questionary import Choice
+    while True:
+        query = _ask_text(questionary, f"Search your {label}:",
+                          "(part of the name; empty = back)")
+        if not query:
+            return None
+        matches = [r for r in rows if query.casefold() in r["title"].casefold()]
+        if not matches:
+            console.print(f"[yellow]No {label} match that search — try again.[/]")
+            continue
+        choices = _yt_playlist_choices(Choice, matches, id_key) + [
+            Choice("🔎  Search again", "again"),
+            Choice("← Back", "back"),
+        ]
+        pick = questionary.select(f"Matching {label}:", choices=choices).ask()
+        if pick == "again":
+            continue
+        return None if pick in (None, "back") else pick
+
+
+def _yt_download_playlist_id(pid, _dl, questionary):
+    """Ask for a limit, then download a chosen playlist by its hidden ID."""
+    limit = _ask_limit(questionary)
+    if limit is None:
+        return False
+    name, items = ytmusic.playlist_items(pid, limit=limit)
+    _dl(name, items, f"ytmusic://playlist/{pid}")
+    return True
+
+
+def _yt_download_album_id(aid, _dl, questionary):
+    """Ask for a limit, then download a chosen album by its hidden ID."""
+    limit = _ask_limit(questionary)
+    if limit is None:
+        return False
+    name, items = ytmusic.album_items(aid, limit=limit)
+    _dl(name, items, f"ytmusic://album/{aid}")
+    return True
+
+
+def _ytmusic_action(s, console, cli, questionary) -> bool:
+    """YouTube Music: auth, playlists, saved albums, liked songs, discovery."""
+    from questionary import Choice
+    out = paths.default_music_dir()
+    if ytmusic.auth_configured():
+        console.print(f"[green]✓ YouTube Music auth file present: {ytmusic.auth_path()}[/]")
+    else:
+        console.print("[yellow]YouTube Music auth is not set up yet — "
+                      "pick an Auth option first.[/]")
+
+    action = questionary.select("YouTube Music:", choices=[
+        Choice("🔐  Auth: live browser (log in)", "auth_live"),
+        Choice("🌐  Auth: import from browser cookies", "auth_browser"),
+        Choice("📋  Auth: paste/setup headers (interactive)", "auth_paste"),
+        Choice("📂  Auth: import auth file", "auth_file"),
+        Choice("🔐  Auth: OAuth (durable, needs Google Cloud client id/secret)", "oauth"),
+        Choice("✅  Test auth", "test_auth"),
+        Choice("📃  Browse library playlists (pick one to download)", "playlists"),
+        Choice("🎶  Download a playlist (search / URL / ID)", "playlist"),
+        Choice("💿  Browse saved albums (pick one to download)", "albums"),
+        Choice("💿  Download an album (search / URL / ID)", "album"),
+        Choice("❤️   Download liked songs", "liked"),
+        Choice("🌅  Daily discovery", "daily"),
+        Choice("🗓️   Weekly discovery", "weekly"),
+        Choice("← Back", "back"),
+    ]).ask()
+    if action in (None, "back"):
+        return False
+
+    def _dl(name, items, source):
+        return cli._ytmusic_download(
+            name, items, source, s["service"], None, "original", out,
+            False, s["jobs"], True, s["to"], s["bitrate"], s["keep_orig"],
+            s["force"], s.get("aac_encoder", "aac"),
+        )
+
+    try:
+        if action == "auth_live":
+            saved = asyncio.run(ytmusic.capture_browser_auth())
+            console.print(f"[green]✓ YouTube Music auth saved: {saved}[/]")
+        elif action == "auth_browser":
+            browser = questionary.select("Browser:", choices=[
+                Choice(n, n) for n in ytmusic.BROWSER_CHOICES
+            ] + [Choice("← Back", "back")]).ask()
+            if browser in (None, "back"):
+                return True
+            raw_profile = _ask_text(
+                questionary, "Browser profile folder:",
+                "(optional; Enter = default profile)")
+            profile = (os.path.expanduser(raw_profile.strip('"'))
+                       if raw_profile else None)
+            saved = ytmusic.import_browser_auth(browser, profile, remember=True)
+            console.print(f"[green]✓ YouTube Music auth saved: {saved}[/]")
+            console.print("[dim]Cookies will be re-read from the browser on each run.[/]")
+        elif action == "auth_paste":
+            saved = ytmusic.interactive_auth()
+            console.print(f"[green]✓ YouTube Music auth saved: {saved}[/]")
+        elif action == "auth_file":
+            raw_path = _ask_text(questionary, "Auth file:",
+                                 "(browser.json / headers JSON; empty = back)")
+            if not raw_path:
+                return True
+            path = os.path.abspath(os.path.expanduser(raw_path.strip('"')))
+            saved = ytmusic.save_auth_file(path)
+            console.print(f"[green]✓ YouTube Music auth saved: {saved}[/]")
+        elif action == "oauth":
+            saved_id, saved_secret = ytmusic.oauth_credentials()
+            client_id = _ask_text(
+                questionary, "OAuth client id:",
+                "(Google Cloud OAuth client id; empty = keep existing)",
+                default=saved_id or "")
+            client_secret = _ask_password(
+                questionary, "OAuth client secret (hidden; empty = keep existing):")
+            client_id = client_id or saved_id or ""
+            client_secret = client_secret or saved_secret or ""
+            if not client_id or not client_secret:
+                console.print(
+                    "[red]✗ Missing OAuth credentials. Set "
+                    "ytmusic_oauth_client_id / ytmusic_oauth_client_secret in "
+                    "config, or env YTMUSIC_CLIENT_ID / YTMUSIC_CLIENT_SECRET.[/]")
+                return True
+            cfg = paths.load_config()
+            cfg["ytmusic_oauth_client_id"] = client_id
+            cfg["ytmusic_oauth_client_secret"] = client_secret
+            paths.save_config(cfg)
+            console.print("[yellow]A browser window will open for Google consent. "
+                          "Log in and return to the terminal.[/]")
+            saved = ytmusic.save_oauth_auth(client_id, client_secret)
+            console.print(f"[green]✓ YouTube Music OAuth auth saved: {saved}[/]")
+        elif action == "test_auth":
+            ytmusic.verify_auth()
+            console.print("[green]✓ YouTube Music auth is valid.[/]")
+        elif action == "playlists":
+            rows = ytmusic.library_playlists()
+            if not rows:
+                console.print("[yellow]No YouTube Music library playlists found.[/]")
+            else:
+                pid = _yt_pick_playlist(questionary, rows,
+                                        "Your YouTube Music playlists:")
+                if pid:
+                    _yt_download_playlist_id(pid, _dl, questionary)
+        elif action == "liked":
+            limit = _ask_limit(questionary)
+            if limit is None:
+                return True
+            items = ytmusic.liked_items(limit=limit)
+            _dl("YouTube Music Liked Songs", items, "ytmusic://liked")
+        elif action == "playlist":
+            source = questionary.select("Which playlist?", choices=[
+                Choice("🔎  Search my playlists", "search"),
+                Choice("🔗  Paste URL or ID", "paste"),
+                Choice("← Back", "back"),
+            ]).ask()
+            if source in (None, "back"):
+                return True
+            if source == "search":
+                rows = ytmusic.library_playlists()
+                if not rows:
+                    console.print("[yellow]No YouTube Music library playlists found.[/]")
+                    return True
+                pid = _yt_search_my_playlists(questionary, rows, console)
+                if pid:
+                    _yt_download_playlist_id(pid, _dl, questionary)
+            else:  # paste URL/ID — original behaviour
+                url = _ask_text(questionary, "Playlist URL or ID:",
+                                "(?list=… link or playlist ID; empty = back)")
+                if not url:
+                    return True
+                limit = _ask_limit(questionary)
+                if limit is None:
+                    return True
+                name, items = ytmusic.playlist_items(url, limit=limit)
+                _dl(name, items, f"ytmusic://playlist/{ytmusic.playlist_id(url)}")
+        elif action == "albums":
+            rows = ytmusic.library_albums()
+            if not rows:
+                console.print("[yellow]No saved YouTube Music albums found.[/]")
+            else:
+                aid = _yt_pick_playlist(questionary, rows,
+                                        "Your saved YouTube Music albums:",
+                                        id_key="album_id")
+                if aid:
+                    _yt_download_album_id(aid, _dl, questionary)
+        elif action == "album":
+            source = questionary.select("Which album?", choices=[
+                Choice("🔎  Search my albums", "search"),
+                Choice("🔗  Paste URL or ID", "paste"),
+                Choice("← Back", "back"),
+            ]).ask()
+            if source in (None, "back"):
+                return True
+            if source == "search":
+                rows = ytmusic.library_albums()
+                if not rows:
+                    console.print("[yellow]No saved YouTube Music albums found.[/]")
+                    return True
+                aid = _yt_search_my_playlists(questionary, rows, console,
+                                              id_key="album_id", label="albums")
+                if aid:
+                    _yt_download_album_id(aid, _dl, questionary)
+            else:  # paste URL/ID
+                value = _ask_text(questionary, "Album URL or ID:",
+                                  "(browse link or album ID; empty = back)")
+                if not value:
+                    return True
+                limit = _ask_limit(questionary)
+                if limit is None:
+                    return True
+                name, items = ytmusic.album_items(value, limit=limit)
+                _dl(name, items, f"ytmusic://album/{ytmusic.album_id(value)}")
+        elif action in ("daily", "weekly"):
+            period = action
+            mode = questionary.select(
+                "Discovery source:",
+                default=s.get("ytmusic_discovery") or ytmusic.discovery_mode(),
+                choices=list(ytmusic.DISCOVERY_MODES)).ask()
+            if mode is None:
+                return True
+            limit = _ask_limit(questionary)
+            if limit is None:
+                return True
+            today = dt.date.today()
+            if period == "weekly":
+                year, week, _ = today.isocalendar()
+                label = f"Weekly {year}-W{week:02d}"
+                source = f"ytmusic://weekly/{year}-W{week:02d}"
+            else:
+                label = f"Daily {today.isoformat()}"
+                source = f"ytmusic://daily/{today.isoformat()}"
+            items = ytmusic.discovery_items(period, mode=mode, limit=limit)
+            _dl(f"YouTube Music {label}", items, source)
+    except ytmusic.YTMusicError as e:
+        console.print(f"[red]✗ {e}[/]")
+    except Exception as e:
+        console.print(f"[red]Error: {e}[/]")
+    return True
+
+
 # --- settings : scroll a list, edit ONE row, ← Back to leave ----------------
 
 def _settings_menu(s, console, questionary) -> None:
@@ -507,6 +795,11 @@ def _settings_menu(s, console, questionary) -> None:
                 Choice(f"Transcoding: {_to_label(s)}", "to"),
                 Choice(f"Keep the original FLAC: {_onoff(s['keep_orig'])}", "keep"),
                 Choice(f"Force re-download: {_onoff(s['force'])}", "force"),
+                Choice(f"AAC encoder (AAC/M4A): {s['aac_encoder']}", "aac_encoder"),
+                Choice(f"YT Music discovery: {s['ytmusic_discovery']}", "ytmusic_discovery"),
+                Choice(f"Folder format: {organize.folder_format()}", "folder_format"),
+                Choice(f"Playlist folder format: {organize.playlist_folder_format()}",
+                       "playlist_folder_format"),
                 Choice(f"Music folder: {paths.default_music_dir()}", "music"),
                 Choice("← Back", "back"),
             ],
@@ -561,6 +854,33 @@ def _edit_setting(key, s, console, questionary) -> None:
             return
         s["force"] = bool(v)
         _save_settings(s)
+    elif key == "aac_encoder":
+        v = questionary.select("AAC encoder (for --to aac/m4a):",
+                               default=s["aac_encoder"] if s["aac_encoder"] in _AAC_ENCODERS
+                               else "aac",
+                               choices=_AAC_ENCODERS).ask()
+        if not v:
+            return
+        s["aac_encoder"] = v
+        _save_settings(s)
+    elif key == "ytmusic_discovery":
+        cur = s["ytmusic_discovery"] if s["ytmusic_discovery"] in ytmusic.DISCOVERY_MODES \
+            else ytmusic.discovery_mode()
+        v = questionary.select("YouTube Music discovery source:", default=cur,
+                               choices=list(ytmusic.DISCOVERY_MODES)).ask()
+        if not v:
+            return
+        s["ytmusic_discovery"] = v
+        _save_settings(s)
+    elif key in ("folder_format", "playlist_folder_format"):
+        cur = (organize.folder_format() if key == "folder_format"
+               else organize.playlist_folder_format())
+        v = _ask_text(questionary, "Folder path template:", "(empty = cancel)", default=cur)
+        if not v:
+            return
+        cfg = paths.load_config()
+        cfg[key] = v
+        paths.save_config(cfg)
     elif key == "music":
         m = questionary.text("Music folder:", default=paths.default_music_dir()).ask()
         if not m or not m.strip():

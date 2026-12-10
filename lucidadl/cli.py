@@ -935,7 +935,7 @@ def _ytmusic_fail(exc: Exception) -> None:
 
 @cli.group("ytmusic")
 def ytmusic_group():
-    """YouTube Music: authenticated liked songs, playlists, and discovery."""
+    """YouTube Music: authenticated liked songs, playlists, albums, and discovery."""
 
 
 @ytmusic_group.command("auth")
@@ -943,25 +943,70 @@ def ytmusic_group():
               default=None, help="File containing browser request headers.")
 @click.option("--auth-file", "auth_file", type=click.Path(exists=True, dir_okay=False),
               default=None, help="Existing ytmusicapi browser.json to copy.")
+@click.option("--from-browser", "from_browser",
+              type=click.Choice(ytmusic.BROWSER_CHOICES, case_sensitive=False),
+              default=None, help="Import cookies from an installed browser profile "
+                                 "(chrome, firefox, edge, …).")
+@click.option("--browser-profile", "browser_profile", type=click.Path(exists=False),
+              default=None, help="Browser profile folder (only with --from-browser).")
+@click.option("--no-remember", is_flag=True,
+              help="Do not remember the browser source for automatic cookie refresh.")
 @click.option("--live", is_flag=True,
               help="Open Chromium, load music.youtube.com, and copy cookies after login "
                    "(default when no file is given).")
 @click.option("--paste", is_flag=True,
-              help="Paste request headers manually instead of using the live browser.")
-def ytmusic_auth_cmd(headers_file, auth_file, live, paste):
-    """Save YouTube Music browser auth for liked songs and discovery."""
-    if sum(bool(value) for value in (headers_file, auth_file, live, paste)) > 1:
+              help="Paste auth manually (raw headers, 'Copy as fetch', cURL, "
+                   "or a JSON headers object) instead of using the live browser.")
+@click.option("--oauth", is_flag=True,
+              help="Use OAuth (durable; requires a Google Cloud OAuth client id/secret).")
+@click.option("--client-id", default=None,
+              help="Google Cloud OAuth client id (only with --oauth).")
+@click.option("--client-secret", default=None,
+              help="Google Cloud OAuth client secret (only with --oauth).")
+def ytmusic_auth_cmd(headers_file, auth_file, from_browser, browser_profile, no_remember,
+                     live, paste, oauth, client_id, client_secret):
+    """Save YouTube Music browser auth for liked songs and discovery.
+
+    --oauth is the durable option (browser/header auth can expire): it needs a
+    Google Cloud OAuth client id/secret and opens a browser for Google consent.
+    """
+    if sum(bool(value) for value in
+           (headers_file, auth_file, from_browser, live, paste, oauth)) > 1:
         raise click.UsageError(
-            "Choose one of --headers-file, --auth-file, --live, or --paste.")
+            "Choose one of --headers-file, --auth-file, --from-browser, --live, "
+            "or --paste.")
+    if browser_profile and not from_browser:
+        raise click.UsageError("--browser-profile requires --from-browser.")
+    if (client_id or client_secret) and not oauth:
+        raise click.UsageError("--client-id/--client-secret require --oauth.")
     try:
-        if auth_file:
+        if oauth:
+            saved_id, saved_secret = ytmusic.oauth_credentials()
+            client_id = client_id or saved_id or click.prompt("OAuth client id")
+            client_secret = (client_secret or saved_secret
+                             or click.prompt("OAuth client secret", hide_input=True))
+            cfg = paths.load_config()
+            cfg["ytmusic_oauth_client_id"] = client_id
+            cfg["ytmusic_oauth_client_secret"] = client_secret
+            paths.save_config(cfg)
+            click.echo("A browser window will open for Google consent. "
+                       "Log in and return to the terminal.")
+            path = ytmusic.save_oauth_auth(client_id, client_secret)
+        elif auth_file:
             path = ytmusic.save_auth_file(auth_file)
         elif headers_file:
             with open(headers_file, encoding="utf-8") as handle:
                 path = ytmusic.save_auth_headers(handle.read())
+        elif from_browser:
+            click.echo(f"Reading cookies from {from_browser}…")
+            path = ytmusic.import_browser_auth(from_browser, browser_profile,
+                                              remember=not no_remember)
+            if not no_remember:
+                click.echo("Cookies will be re-read from the browser on each run.")
         elif paste:
-            click.echo("Open https://music.youtube.com in a browser, then copy the "
-                       "request headers for a music.youtube.com request.")
+            click.echo("Open https://music.youtube.com, then paste a request's "
+                       "raw headers, 'Copy as fetch', 'Copy as cURL', or a JSON "
+                       "headers object.")
             path = ytmusic.interactive_auth()
         else:
             click.echo("A Chromium window will open. Log in to YouTube Music, then return to the terminal.")
@@ -985,6 +1030,24 @@ def ytmusic_playlists_cmd():
         return
     for row in rows:
         click.echo(f'{row["playlist_id"]}  {row["title"]}')
+
+
+@ytmusic_group.command("albums")
+def ytmusic_albums_cmd():
+    """List your saved YouTube Music albums."""
+    try:
+        rows = ytmusic.library_albums()
+    except ytmusic.YTMusicError as exc:
+        _ytmusic_fail(exc)
+        return
+    if not rows:
+        click.secho("No saved YouTube Music albums found.", fg="yellow")
+        return
+    for row in rows:
+        line = f'{row["album_id"]}  {row["title"]}'
+        if row["artist"]:
+            line += f'  — {row["artist"]}'
+        click.echo(line)
 
 
 @ytmusic_group.command("liked")
@@ -1028,6 +1091,27 @@ def ytmusic_playlist_cmd(url, limit, service, country, downscale, out, organize_
         raise click.exceptions.Exit(1)
 
 
+@ytmusic_group.command("album")
+@click.argument("value")
+@click.option("--limit", default=0, type=click.IntRange(0, 100000),
+              help="Maximum tracks (0 = all).")
+@_service_opts
+def ytmusic_album_cmd(value, limit, service, country, downscale, out, organize_on,
+                      jobs, to_fmt, bitrate, keep_orig, force, hidden, aac_encoder):
+    """Download a saved YouTube Music album by browse ID, URL or playlist ID."""
+    try:
+        name, items = ytmusic.album_items(value, limit=limit)
+    except ytmusic.YTMusicError as exc:
+        _ytmusic_fail(exc)
+        return
+    ok = _ytmusic_download(
+        name, items, f"ytmusic://album/{ytmusic.album_id(value)}", service,
+        country, downscale, out, hidden, jobs, organize_on, to_fmt, bitrate,
+        keep_orig, force, aac_encoder)
+    if not ok:
+        raise click.exceptions.Exit(1)
+
+
 def _ytmusic_discovery(period: str, mode: Optional[str], limit: int,
                        service: str, country: Optional[str], downscale: str,
                        out: str, hidden: bool, jobs: int, organize_on: bool,
@@ -1043,6 +1127,11 @@ def _ytmusic_discovery(period: str, mode: Optional[str], limit: int,
         source = f"ytmusic://daily/{today.isoformat()}"
     try:
         items = ytmusic.discovery_items(period, mode=mode, limit=limit)
+    except ytmusic.HistoryEmpty as exc:
+        click.secho(f"✗ {exc}", fg="red")
+        click.secho("Tip: enable listening history on music.youtube.com, "
+                    "or run with --mode home.", fg="yellow")
+        raise click.exceptions.Exit(1)
     except ytmusic.YTMusicError as exc:
         _ytmusic_fail(exc)
         return
